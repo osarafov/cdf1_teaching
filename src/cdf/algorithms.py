@@ -15,8 +15,10 @@ Adding a new function with Copilot
 """
 
 import math
-import Rhino.Geometry as rg
 import random
+import System
+import System.Drawing as sd
+import Rhino.Geometry as rg
 
 def create_fractal_tree(
     base_point=None,
@@ -235,8 +237,6 @@ def create_crochet_pseudosphere(
     # 3 + 4. Work the rounds. Round 1 puts one stitch on each ring position,
     # every later round puts `increase` stitches into each stitch.
     # ------------------------------------------------------------------
-    grow_from = {}  # stitch index -> index of the stitch it was worked into
-
     for round_index in range(rounds):
         per_stitch = 1 if round_index == 0 else increase
         if len(ring) * per_stitch > max_stitches:
@@ -295,6 +295,453 @@ def create_crochet_pseudosphere(
 
         ring = new_ring
         relax(iterations)
+
+    # ------------------------------------------------------------------
+    # Build the Rhino mesh
+    # ------------------------------------------------------------------
+    mesh = rg.Mesh()
+    for p in points:
+        mesh.Vertices.Add(p[0], p[1], p[2])
+    for a, b, c in faces:
+        mesh.Faces.AddFace(a, b, c)
+    mesh.Normals.ComputeNormals()
+    mesh.Compact()
+    return mesh
+
+def create_crochet_hyperbolic_surface(
+    curve=None,
+    rounds=4,
+    first_round=12,
+    increase=3,
+    height_multiplier=1.0,
+    iterations=150,
+    seed=1,
+    max_stitches=1500,
+):
+    """Build a crocheted surface from a Grasshopper input curve.
+
+    Params:
+        curve (Rhino.Geometry.Curve): Open or closed input curve.
+        rounds (int): Number of generated rounds. Default 4.
+        first_round (int): Number of vertices placed on the input curve.
+        increase (int): New stitches worked into each stitch. Default 3.
+        height_multiplier (float): Multiply the stitch width after every
+            generated round. Stitch height is always twice the current width.
+            Default 1.0; below 1.0 shrinks stitches and above 1.0 grows them.
+        iterations (int): Relaxation steps after each round. Default 150.
+            More steps give a smoother result but take longer.
+        seed (int): Seed for the small random offsets that let the surface
+            ruffle. Same seed gives the same shape. Default 1.
+        max_stitches (int): Safety limit on stitches in a generated round.
+            Default 1500.
+
+    Returns:
+        Rhino.Geometry.Mesh: The crocheted surface. Rings remain open or
+        closed according to the input curve.
+    """
+    if curve is None:
+        raise ValueError("curve must be an open or closed Rhino.Geometry.Curve")
+    if not curve.IsValid:
+        raise ValueError("curve must be a valid Rhino.Geometry.Curve")
+    if not isinstance(first_round, int) or first_round < 2:
+        raise ValueError("first_round must be at least 2")
+    if not isinstance(increase, int) or increase < 1:
+        raise ValueError("increase must be at least 1")
+    if not isinstance(rounds, int) or rounds < 0:
+        raise ValueError("rounds must be a non-negative integer")
+    if not isinstance(iterations, int) or iterations < 0:
+        raise ValueError("iterations must be a non-negative integer")
+    if not isinstance(max_stitches, int) or max_stitches < 1:
+        raise ValueError("max_stitches must be a positive integer")
+
+    if height_multiplier is None:
+        height_multiplier = 1.0
+    if hasattr(height_multiplier, "Value"):
+        height_multiplier = height_multiplier.Value
+    if isinstance(height_multiplier, (list, tuple)):
+        if len(height_multiplier) == 0:
+            height_multiplier = 1.0
+        else:
+            height_multiplier = height_multiplier[0]
+    try:
+        height_multiplier = float(height_multiplier)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("height_multiplier must be a positive number")
+    if not math.isfinite(height_multiplier) or height_multiplier <= 0:
+        raise ValueError("height_multiplier must be a positive number")
+
+    curve_length = curve.GetLength()
+    if curve_length <= 1e-9:
+        raise ValueError("curve must have a non-zero length")
+
+    closed = curve.IsClosed
+    def point_at_distance(distance):
+        return curve.PointAtLength(
+            max(0.0, min(curve_length, distance))
+        )
+
+    def point_at_wrapped_distance(distance):
+        return curve.PointAtLength(distance % curve_length)
+
+    def chord_length(first_distance, second_distance, wrap=False):
+        first_point = (
+            point_at_wrapped_distance(first_distance)
+            if wrap else point_at_distance(first_distance)
+        )
+        second_point = (
+            point_at_wrapped_distance(second_distance)
+            if wrap else point_at_distance(second_distance)
+        )
+        return first_point.DistanceTo(second_point)
+
+    def curve_distances():
+        segment_count = first_round if closed else first_round - 1
+        distances = [
+            curve_length * index / segment_count
+            for index in range(first_round)
+        ]
+
+        for _ in range(30):
+            previous = distances[:]
+            for index in range(1, first_round - (0 if closed else 1)):
+                previous_distance = (
+                    distances[index - 1] if index > 0 else 0.0
+                )
+                next_distance = (
+                    distances[(index + 1) % first_round]
+                    if closed else distances[index + 1]
+                )
+                if closed and next_distance <= previous_distance:
+                    next_distance += curve_length
+
+                low = previous_distance
+                high = next_distance
+                for _ in range(20):
+                    left = low + (high - low) / 3.0
+                    right = high - (high - low) / 3.0
+                    left_cost = (
+                        chord_length(previous_distance, left, closed)
+                        - chord_length(left, next_distance, closed)
+                    ) ** 2
+                    right_cost = (
+                        chord_length(previous_distance, right, closed)
+                        - chord_length(right, next_distance, closed)
+                    ) ** 2
+                    if left_cost < right_cost:
+                        high = right
+                    else:
+                        low = left
+                distances[index] = (low + high) / 2.0
+
+            if max(
+                abs(a - b) for a, b in zip(distances, previous)
+            ) < curve_length * 1e-8:
+                break
+
+        return distances
+
+    sampled_distances = curve_distances()
+    sampled_curve_points = [
+        point_at_wrapped_distance(distance) if closed
+        else point_at_distance(distance)
+        for distance in sampled_distances
+    ]
+    stitch_width = sum(
+        sampled_curve_points[index].DistanceTo(
+            sampled_curve_points[(index + 1) % first_round]
+        )
+        for index in range(first_round if closed else first_round - 1)
+    ) / (first_round if closed else first_round - 1)
+    if stitch_width <= 1e-9:
+        raise ValueError("curve must produce non-zero stitch spacing")
+    stitch_height = 2.0 * stitch_width
+
+    def unit(vector):
+        length = math.sqrt(sum(component * component for component in vector))
+        if length <= 1e-12:
+            raise ValueError("curve contains a zero-length tangent")
+        return [component / length for component in vector]
+
+    def dot(first, second):
+        return sum(a * b for a, b in zip(first, second))
+
+    def cross(first, second):
+        return [
+            first[1] * second[2] - first[2] * second[1],
+            first[2] * second[0] - first[0] * second[2],
+            first[0] * second[1] - first[1] * second[0],
+        ]
+
+    def subtract(first, second):
+        return [a - b for a, b in zip(first, second)]
+
+    def scale(vector, factor):
+        return [component * factor for component in vector]
+
+    tangents = []
+    for index in range(first_round):
+        previous = sampled_curve_points[index - 1] if (
+            closed or index > 0
+        ) else sampled_curve_points[index]
+        following = sampled_curve_points[(index + 1) % first_round] if (
+            closed or index < first_round - 1
+        ) else sampled_curve_points[index]
+        tangents.append(unit([
+            following.X - previous.X,
+            following.Y - previous.Y,
+            following.Z - previous.Z,
+        ]))
+
+    reference = [0.0, 0.0, 1.0]
+    if abs(dot(tangents[0], reference)) > 0.95:
+        reference = [1.0, 0.0, 0.0]
+    normals = [
+        unit(cross(reference, tangents[0]))
+    ]
+    for tangent in tangents[1:]:
+        normal = subtract(normals[-1],
+                          scale(tangent, dot(normals[-1], tangent)))
+        if dot(normal, normal) <= 1e-12:
+            normal = cross(tangent, tangents[0])
+        normals.append(unit(normal))
+
+    curve_center = [
+        sum(point.X for point in sampled_curve_points) / first_round,
+        sum(point.Y for point in sampled_curve_points) / first_round,
+        sum(point.Z for point in sampled_curve_points) / first_round,
+    ]
+
+    rng = random.Random(seed)
+
+    points = []    # [x, y, z] of every stitch
+    fixed = []     # True for stitches that must not move (the starting ring)
+    growth_directions = []
+    springs = []   # (i, j, rest_length, stiffness)
+    linked = set() # pairs joined by a spring, these are skipped in collision
+    faces = []     # (a, b, c) vertex indices
+
+    def add_spring(i, j, rest, stiffness):
+        springs.append((i, j, rest, stiffness))
+        linked.add((min(i, j), max(i, j)))
+
+    # ------------------------------------------------------------------
+    # The input curve is the starting ring. It stays fixed.
+    # ------------------------------------------------------------------
+    ring = []
+    for point, tangent, normal in zip(
+        sampled_curve_points, tangents, normals
+    ):
+        points.append([point.X, point.Y, point.Z])
+        fixed.append(True)
+        ring.append(len(points) - 1)
+        if closed:
+            radial = [
+                point.X - curve_center[0],
+                point.Y - curve_center[1],
+                point.Z - curve_center[2],
+            ]
+            radial = subtract(radial, scale(tangent, dot(radial, tangent)))
+            growth_directions.append(
+                unit(radial) if dot(radial, radial) > 1e-12 else normal
+            )
+        else:
+            growth_directions.append(normal)
+
+    ring_edges = len(ring) if closed else len(ring) - 1
+    for i in range(ring_edges):
+        add_spring(
+            ring[i],
+            ring[(i + 1) % len(ring)] if closed else ring[i + 1],
+            stitch_width,
+            1.0,
+        )
+
+    # ------------------------------------------------------------------
+    # Relaxation: springs keep stitch sizes, collisions keep stitches apart.
+    # ------------------------------------------------------------------
+    collision_distance = 0.9 * stitch_width
+
+    def relax(steps):
+        for _ in range(steps):
+            # springs
+            for i, j, rest, stiffness in springs:
+                a = points[i]
+                b = points[j]
+                dx = b[0] - a[0]
+                dy = b[1] - a[1]
+                dz = b[2] - a[2]
+                length = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if length < 1e-9:
+                    continue
+                move = stiffness * (length - rest) / length
+                if fixed[i] and fixed[j]:
+                    continue
+                if fixed[i]:
+                    b[0] -= dx * move
+                    b[1] -= dy * move
+                    b[2] -= dz * move
+                elif fixed[j]:
+                    a[0] += dx * move
+                    a[1] += dy * move
+                    a[2] += dz * move
+                else:
+                    move *= 0.5
+                    a[0] += dx * move
+                    a[1] += dy * move
+                    a[2] += dz * move
+                    b[0] -= dx * move
+                    b[1] -= dy * move
+                    b[2] -= dz * move
+
+            # collisions: sort stitches into a grid, compare only neighbours
+            cell = collision_distance
+            grid = {}
+            for index, p in enumerate(points):
+                key = (int(math.floor(p[0] / cell)),
+                       int(math.floor(p[1] / cell)),
+                       int(math.floor(p[2] / cell)))
+                grid.setdefault(key, []).append(index)
+
+            for (cx, cy, cz), members in grid.items():
+                for ox in (-1, 0, 1):
+                    for oy in (-1, 0, 1):
+                        for oz in (-1, 0, 1):
+                            others = grid.get((cx + ox, cy + oy, cz + oz))
+                            if not others:
+                                continue
+                            for i in members:
+                                for j in others:
+                                    if j <= i:
+                                        continue
+                                    if fixed[i] and fixed[j]:
+                                        continue
+                                    if (i, j) in linked:
+                                        continue
+                                    a = points[i]
+                                    b = points[j]
+                                    dx = b[0] - a[0]
+                                    dy = b[1] - a[1]
+                                    dz = b[2] - a[2]
+                                    d2 = dx * dx + dy * dy + dz * dz
+                                    if d2 >= cell * cell or d2 < 1e-12:
+                                        continue
+                                    dist = math.sqrt(d2)
+                                    push = (cell - dist) / dist
+                                    if fixed[i]:
+                                        b[0] += dx * push
+                                        b[1] += dy * push
+                                        b[2] += dz * push
+                                    elif fixed[j]:
+                                        a[0] -= dx * push
+                                        a[1] -= dy * push
+                                        a[2] -= dz * push
+                                    else:
+                                        push *= 0.5
+                                        a[0] -= dx * push
+                                        a[1] -= dy * push
+                                        a[2] -= dz * push
+                                        b[0] += dx * push
+                                        b[1] += dy * push
+                                        b[2] += dz * push
+
+    # ------------------------------------------------------------------
+    # Work the rounds. The input curve is already the second ring, so every
+    # generated round applies the increase immediately.
+    # ------------------------------------------------------------------
+    grow_from = {}  # stitch index -> index of the stitch it was worked into
+
+    base_stitch_width = stitch_width
+    base_stitch_height = stitch_height
+    current_stitch_width = base_stitch_width
+    current_stitch_height = base_stitch_height
+
+    for round_index in range(rounds):
+        per_stitch = increase
+        if len(ring) * per_stitch > max_stitches:
+            break  # next round would be too big, stop at the last one that fits
+        new_ring = []
+        children_of = []
+
+        for parent_index, parent in enumerate(ring):
+            p = points[parent]
+
+            # Growth follows the local frame of the input curve.
+            direction = growth_directions[parent]
+
+            children = []
+            for child_index in range(per_stitch):
+                jitter = 0.3 * current_stitch_width
+                if closed:
+                    phase = 2.0 * math.pi * (
+                        parent_index + child_index / per_stitch
+                    ) / len(ring)
+                    offset = [
+                        jitter * math.sin(phase),
+                        jitter * math.sin(phase + 2.0 * math.pi / 3.0),
+                        jitter * math.sin(phase + 4.0 * math.pi / 3.0),
+                    ]
+                else:
+                    offset = [
+                        rng.uniform(-jitter, jitter)
+                        for _ in range(3)
+                    ]
+                points.append([
+                    p[0] + direction[0] * current_stitch_height + offset[0],
+                    p[1] + direction[1] * current_stitch_height + offset[1],
+                    p[2] + direction[2] * current_stitch_height + offset[2],
+                ])
+                fixed.append(False)
+                growth_directions.append(direction)
+                child = len(points) - 1
+                children.append(child)
+                new_ring.append(child)
+                # the post of the stitch
+                add_spring(parent, child, current_stitch_height, 1.0)
+            children_of.append(children)
+
+        count = len(new_ring)
+        edge_count = count if closed else count - 1
+        for k in range(edge_count):
+            # top of the round: every stitch is one stitch_width wide
+            add_spring(
+                new_ring[k],
+                new_ring[(k + 1) % count] if closed else new_ring[k + 1],
+                current_stitch_width,
+                1.0,
+            )
+            # weak spring to the stitch after next, keeps the round smooth
+            if closed:
+                add_spring(
+                    new_ring[k],
+                    new_ring[(k + 2) % count],
+                    2.0 * current_stitch_width,
+                    0.15,
+                )
+            elif k + 2 < count:
+                add_spring(
+                    new_ring[k],
+                    new_ring[k + 2],
+                    2.0 * current_stitch_width,
+                    0.15,
+                )
+
+        # faces between the old round and the new round
+        parents = len(ring)
+        parent_edges = parents if closed else parents - 1
+        for j in range(parent_edges):
+            children = children_of[j]
+            next_index = (j + 1) % parents if closed else j + 1
+            next_parent = ring[next_index]
+            next_child = children_of[next_index][0]
+            for k in range(len(children) - 1):
+                faces.append((ring[j], children[k], children[k + 1]))
+            faces.append((ring[j], children[-1], next_child))
+            faces.append((ring[j], next_child, next_parent))
+
+        ring = new_ring
+        relax(iterations)
+        current_stitch_width *= height_multiplier
+        current_stitch_height = 2.0 * current_stitch_width
 
     # ------------------------------------------------------------------
     # Build the Rhino mesh
@@ -585,3 +1032,395 @@ def grow_tangent_spheres(
 
     return spheres, lines, tip_points
 
+
+# ======================================================================
+# Archimedean 3D triangle tile pattern
+# ======================================================================
+
+DEFAULT_TRIANGLE_TILE_SIDE_LENGTH = 10.0
+DEFAULT_TRIANGLE_TILE_COUNT = 1
+DEFAULT_TRIANGLE_TILE_GAP_PERCENT = 0.0
+DEFAULT_TRIANGLE_TILE_CONTRAST = 5
+
+
+def create_archimedean_triangle_tiles(
+    tile_color=None,
+    contrast=DEFAULT_TRIANGLE_TILE_CONTRAST,
+    side_length=DEFAULT_TRIANGLE_TILE_SIDE_LENGTH,
+    tile_count=DEFAULT_TRIANGLE_TILE_COUNT,
+    gap_percent=DEFAULT_TRIANGLE_TILE_GAP_PERCENT,
+    upright_pattern=None,
+    inverted_pattern=None,
+):
+    """Create a triangular Archimedean tile pattern as grouped meshes.
+
+    Each returned mesh represents one tile and contains exactly three
+    triangular faces. The three faces share no gaps; gaps are applied only
+    between neighboring tiles.
+
+    Params:
+        tile_color: RGB color/list/string or None for grayscale. Examples:
+            (128, 128, 128), [255, 128, 64], or "255,128,64".
+        contrast (int): 0-10. Default 5.
+        side_length (float): Length of one tile side. Default 10.0.
+        tile_count (int): Number of tiles, starting at the origin. Default 1.
+        gap_percent (float): 0-100 mapping to 0-27 percent of the tile side.
+            Default 0.0.
+        upright_pattern (list[int]): Three values 0-2 for an upright tile.
+            0 is dark, 1 is base, 2 is bright.
+        inverted_pattern (list[int]): Same values for an inverted tile.
+
+    Returns:
+        tuple: (tile_meshes, example_meshes)
+            tile_meshes   -- list of one 3-face mesh per pattern tile
+            example_meshes -- two adjacent upright/inverted example meshes
+    """
+
+    def parse_color(value):
+        if value is None:
+            return (128, 128, 128)
+
+        if isinstance(value, str):
+            parts = [part.strip() for part in value.split(",")]
+            if len(parts) == 3:
+                return tuple(max(0, min(255, int(float(part))))
+                             for part in parts)
+
+        if hasattr(value, "R") and hasattr(value, "G") and hasattr(value, "B"):
+            return (int(value.R), int(value.G), int(value.B))
+
+        try:
+            values = list(value)
+            if len(values) == 3:
+                return tuple(max(0, min(255, int(float(v))))
+                             for v in values)
+        except (TypeError, ValueError):
+            pass
+
+        raise ValueError("tile_color must be RGB values or 'r,g,b'")
+
+    def parse_pattern(value, name):
+        if value is None:
+            result = [1, 1, 1]
+        else:
+            try:
+                if hasattr(value, "Value"):
+                    value = value.Value
+
+                if isinstance(value, str):
+                    value = value.strip()
+                    value = value.strip("[](){}")
+                    value = value.replace(";", ",")
+                    value = value.replace(" ", ",")
+                    raw_values = [part for part in value.split(",") if part.strip()]
+                elif isinstance(value, (list, tuple)):
+                    if len(value) == 1 and isinstance(value[0], (list, tuple)):
+                        value = value[0]
+                    raw_values = list(value)
+                else:
+                    raw_values = list(value)
+
+                result = []
+                for item in raw_values:
+                    if hasattr(item, "Value"):
+                        item = item.Value
+                    numeric = float(item)
+                    if not math.isfinite(numeric) or numeric != int(numeric):
+                        raise ValueError
+                    result.append(int(numeric))
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(name + " must contain three integers from 0 to 2")
+
+        if len(result) != 3:
+            raise ValueError(name + " must contain exactly three values")
+        if any(v < 0 or v > 2 for v in result):
+            raise ValueError(name + " values must be between 0 and 2")
+        return result
+
+    def scalar_value(value, default=None):
+        if value is None:
+            return default
+        if hasattr(value, "Value"):
+            try:
+                value = value.Value
+            except Exception:
+                pass
+        if isinstance(value, (list, tuple)):
+            if len(value) == 0:
+                return default
+            value = value[0]
+        return value
+
+    contrast = scalar_value(contrast, DEFAULT_TRIANGLE_TILE_CONTRAST)
+    try:
+        contrast = float(contrast)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("contrast must be a number between 0 and 10")
+    if not math.isfinite(contrast):
+        raise ValueError("contrast must be a number between 0 and 10")
+    contrast = max(0.0, min(10.0, contrast))
+
+    side_length = scalar_value(side_length, DEFAULT_TRIANGLE_TILE_SIDE_LENGTH)
+    try:
+        side_length = float(side_length)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("side_length must be a positive number")
+    if not math.isfinite(side_length) or side_length <= 0:
+        raise ValueError("side_length must be a positive number")
+
+    tile_count = scalar_value(tile_count, DEFAULT_TRIANGLE_TILE_COUNT)
+    try:
+        tile_count_float = float(tile_count)
+        tile_count = int(tile_count_float)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("tile_count must be a positive integer")
+    if tile_count < 1 or tile_count_float != tile_count:
+        raise ValueError("tile_count must be a positive integer")
+    if tile_count > 10000:
+        raise ValueError("tile_count is limited to 10000 for Rhino/Grasshopper performance")
+
+    gap_percent = scalar_value(gap_percent, DEFAULT_TRIANGLE_TILE_GAP_PERCENT)
+    try:
+        gap_percent = float(gap_percent)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("gap_percent must be a number between 0 and 100")
+    if not math.isfinite(gap_percent):
+        raise ValueError("gap_percent must be a number between 0 and 100")
+    gap_percent = max(0.0, min(100.0, gap_percent))
+    mapped_gap_percent = gap_percent * 0.27
+
+    base = parse_color(tile_color)
+    upright_pattern = parse_pattern(upright_pattern, "upright_pattern")
+    inverted_pattern = parse_pattern(inverted_pattern, "inverted_pattern")
+
+    contrast_fraction = contrast / 10.0
+
+    def shade(component):
+        dark = component * (1.0 - contrast_fraction)
+        bright = component + (255.0 - component) * contrast_fraction
+        return (
+            int(round(dark)),
+            int(round(component)),
+            int(round(bright)),
+        )
+
+    shades = (
+        tuple(shade(channel)[0] for channel in base),
+        tuple(shade(channel)[1] for channel in base),
+        tuple(shade(channel)[2] for channel in base),
+    )
+
+    face_colors = tuple(
+        sd.Color.FromArgb(rgb[0], rgb[1], rgb[2])
+        for rgb in shades
+    )
+
+    height = side_length * math.sqrt(3.0) * 0.5
+    e1 = rg.Vector3d(side_length, 0.0, 0.0)
+    e2 = rg.Vector3d(side_length * 0.5, height, 0.0)
+
+    def lattice_point(i, j):
+        return rg.Point3d(
+            i * e1.X + j * e2.X,
+            i * e1.Y + j * e2.Y,
+            0.0,
+        )
+
+    def triangle_vertices(i, j, upright):
+        p0 = lattice_point(i, j)
+        p1 = lattice_point(i + 1, j)
+        p2 = lattice_point(i, j + 1)
+        if upright:
+            return (p0, p1, p2)
+        p3 = lattice_point(i + 1, j + 1)
+        return (p1, p2, p3)
+
+    def triangle_center(vertices):
+        return rg.Point3d(
+            (vertices[0].X + vertices[1].X + vertices[2].X) / 3.0,
+            (vertices[0].Y + vertices[1].Y + vertices[2].Y) / 3.0,
+            0.0,
+        )
+
+    # One physical clearance is used for both kinds of gap.
+    target_gap_distance = side_length * mapped_gap_percent / 100.0
+    polygon_inset = target_gap_distance * 0.5
+
+    def offset_triangle(vertices, distance, edge_distances=None):
+        center = triangle_center(vertices)
+        shifted_edges = []
+
+        for edge_index in range(3):
+            edge_distance = (
+                edge_distances[edge_index]
+                if edge_distances is not None
+                else distance
+            )
+            p = vertices[edge_index]
+            q = vertices[(edge_index + 1) % 3]
+
+            edge_x = q.X - p.X
+            edge_y = q.Y - p.Y
+            edge_length = math.sqrt(edge_x * edge_x + edge_y * edge_y)
+            if edge_length <= 1e-12:
+                return vertices
+
+            left_normal = rg.Vector3d(-edge_y / edge_length,
+                                      edge_x / edge_length,
+                                      0.0)
+            right_normal = rg.Vector3d(edge_y / edge_length,
+                                       -edge_x / edge_length,
+                                       0.0)
+
+            midpoint = rg.Point3d(
+                (p.X + q.X) * 0.5,
+                (p.Y + q.Y) * 0.5,
+                0.0,
+            )
+
+            to_center_x = center.X - midpoint.X
+            to_center_y = center.Y - midpoint.Y
+            if left_normal.X * to_center_x + left_normal.Y * to_center_y > 0:
+                inward_normal = left_normal
+            else:
+                inward_normal = right_normal
+
+            shifted_edges.append((
+                rg.Point3d(midpoint.X + inward_normal.X * edge_distance,
+                           midpoint.Y + inward_normal.Y * edge_distance,
+                           0.0),
+                rg.Vector3d(edge_x, edge_y, 0.0),
+            ))
+
+        inset_vertices = []
+        for vertex_index in range(3):
+            previous_edge = shifted_edges[(vertex_index - 1) % 3]
+            next_edge = shifted_edges[vertex_index]
+
+            p1 = previous_edge[0]
+            v1 = previous_edge[1]
+            p2 = next_edge[0]
+            v2 = next_edge[1]
+
+            cross = v1.X * v2.Y - v1.Y * v2.X
+            if abs(cross) <= 1e-12:
+                inset_vertices.append(vertices[vertex_index])
+                continue
+
+            delta_x = p2.X - p1.X
+            delta_y = p2.Y - p1.Y
+            t = (delta_x * v2.Y - delta_y * v2.X) / cross
+            inset_vertices.append(rg.Point3d(
+                p1.X + v1.X * t,
+                p1.Y + v1.Y * t,
+                0.0,
+            ))
+
+        return tuple(inset_vertices)
+
+    def make_tile(i, j, upright):
+        vertices = offset_triangle(
+            triangle_vertices(i, j, upright),
+            polygon_inset,
+        )
+        center = triangle_center(vertices)
+
+        mesh = rg.Mesh()
+
+        sector_vertices = (
+            (center, vertices[1], vertices[2]),
+            (center, vertices[0], vertices[1]),
+            (center, vertices[2], vertices[0]),
+        )
+
+        if upright:
+            pattern = upright_pattern
+        else:
+            pattern = inverted_pattern
+
+            # Pattern 7 is interpreted in the upright frame, then rotated 180°.
+            sector_vertices = (
+                (center, vertices[0], vertices[1]),
+                (center, vertices[1], vertices[2]),
+                (center, vertices[2], vertices[0]),
+            )
+
+        for sector_index in range(3):
+            sector = sector_vertices[sector_index]
+            face_points = offset_triangle(
+                sector,
+                polygon_inset,
+                edge_distances=(polygon_inset, 0.0, polygon_inset),
+            )
+
+            base_index = mesh.Vertices.Count
+            shade_index = pattern[sector_index]
+            face_color = face_colors[shade_index]
+            for point in face_points:
+                mesh.Vertices.Add(point)
+                mesh.VertexColors.Add(face_color)
+            mesh.Faces.AddFace(base_index, base_index + 1, base_index + 2)
+
+        mesh.Normals.ComputeNormals()
+        mesh.Compact()
+        return mesh
+
+    start = (0, 0, True)
+    queue = [start]
+    depths = {start: 0}
+    centers = {start: triangle_center(triangle_vertices(0, 0, True))}
+
+    def neighbors(cell):
+        i, j, upright = cell
+        if upright:
+            return (
+                (i, j, False),
+                (i - 1, j, False),
+                (i, j - 1, False),
+            )
+        return (
+            (i, j, True),
+            (i + 1, j, True),
+            (i, j + 1, True),
+        )
+
+    start_index = 0
+    while start_index < len(queue) and len(queue) < tile_count:
+        cell = queue[start_index]
+        start_index += 1
+        i, j, upright = cell
+        raw_vertices = triangle_vertices(i, j, upright)
+        centers[cell] = triangle_center(raw_vertices)
+
+        for neighbor in neighbors(cell):
+            if len(queue) >= tile_count:
+                break
+            if neighbor not in depths:
+                depths[neighbor] = depths[cell] + 1
+                ni, nj, nupright = neighbor
+                centers[neighbor] = triangle_center(
+                    triangle_vertices(ni, nj, nupright)
+                )
+                queue.append(neighbor)
+
+    ordered = sorted(
+        queue,
+        key=lambda cell: (
+            depths[cell],
+            -math.atan2(
+                centers[cell].Y - centers[start].Y,
+                centers[cell].X - centers[start].X,
+            ),
+        ),
+    )
+
+    tile_meshes = []
+    for cell in ordered[:tile_count]:
+        tile_meshes.append(make_tile(cell[0], cell[1], cell[2]))
+
+    example_meshes = [
+        make_tile(0, 0, True),
+        make_tile(0, 0, False),
+    ]
+
+    return tile_meshes, example_meshes
